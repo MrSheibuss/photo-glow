@@ -120,19 +120,149 @@ a.btn{display:block;text-align:center;text-decoration:none}
       <div class="spin" id="spin" hidden></div>
       <img id="resImg" alt="Your edited photo" hidden>
     </div>
+    <div id="lockBox" hidden>
+      <h2 style="margin-bottom:8px">Keep my real face</h2>
+      <div class="chips" id="lockChips">
+        <button class="chip" data-mode="natural" aria-pressed="true">Natural</button>
+        <button class="chip" data-mode="exact" aria-pressed="false">Exact</button>
+        <button class="chip" data-mode="off" aria-pressed="false">Off</button>
+      </div>
+      <p class="small" id="lockHelp" style="margin-top:8px"></p>
+    </div>
     <div class="row" id="resBtns" hidden>
       <button class="btn ghost" id="compare">Show original</button>
-      <a class="btn" id="save" download="photo-glow.png">Save photo</a>
+      <a class="btn" id="save" download="photo-glow.jpg">Save photo</a>
     </div>
     <p class="small" id="resNote"></p>
   </section>
 </main>
 
+<script type="module">
+// Face restore: finds the face in the original and the AI photo, lines them up,
+// and puts the original face shape back. Runs only on this phone; no extra cost.
+const MP = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+let lmPromise = null;
+function getLandmarker(){
+  if(!lmPromise){
+    lmPromise = (async()=>{
+      const v = await import(MP + "/vision_bundle.mjs");
+      const files = await v.FilesetResolver.forVisionTasks(MP + "/wasm");
+      return v.FaceLandmarker.createFromOptions(files, {
+        baseOptions:{ modelAssetPath: MODEL, delegate:"CPU" }, runningMode:"IMAGE", numFaces:1 });
+    })();
+    lmPromise.catch(()=>{ lmPromise = null; });
+  }
+  return lmPromise;
+}
+function loadImg(src){ return new Promise((res,rej)=>{ const i=new Image(); i.onload=()=>res(i); i.onerror=rej; i.src=src; }); }
+
+// Face outline points (MediaPipe face mesh numbering)
+const JAW=[356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127];
+const BROWS=[70,63,105,66,107,336,296,334,293,300];
+const LIDS=[33,246,161,160,159,158,157,173,133,362,398,384,385,386,387,388,466,263];
+
+function hull(pts){
+  const p=pts.slice().sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+  const cr=(o,a,b)=>(a[0]-o[0])*(b[1]-o[1])-(a[1]-o[1])*(b[0]-o[0]);
+  const lo=[],up=[];
+  for(const q of p){ while(lo.length>=2&&cr(lo[lo.length-2],lo[lo.length-1],q)<=0) lo.pop(); lo.push(q); }
+  for(let i=p.length-1;i>=0;i--){ const q=p[i]; while(up.length>=2&&cr(up[up.length-2],up[up.length-1],q)<=0) up.pop(); up.push(q); }
+  return lo.slice(0,-1).concat(up.slice(0,-1));
+}
+// Blur one channel (3 box passes, close to a soft gaussian)
+function blur(src,w,h,r){
+  r=Math.max(1,Math.round(r));
+  let a=Float32Array.from(src), b=new Float32Array(a.length);
+  const pass=(s,d,horiz)=>{
+    const n=horiz?w:h, m=horiz?h:w;
+    for(let j=0;j<m;j++){
+      const idx=k=>horiz?j*w+k:k*w+j;
+      let acc=0;
+      for(let k=-r;k<=r;k++) acc+=s[idx(Math.min(n-1,Math.max(0,k)))];
+      for(let k=0;k<n;k++){
+        d[idx(k)]=acc/(2*r+1);
+        acc+=s[idx(Math.min(n-1,k+r+1))]-s[idx(Math.max(0,k-r))];
+      }
+    }
+  };
+  for(let i=0;i<3;i++){ pass(a,b,true); pass(b,a,false); }
+  return a;
+}
+
+async function lock(origSrc, editSrc, mode, opts){
+  if(mode==="off") return { ok:true, url:editSrc };
+  const L = await getLandmarker();
+  const [oi, ei] = await Promise.all([loadImg(origSrc), loadImg(editSrc)]);
+  const fo = L.detect(oi).faceLandmarks[0], fe = L.detect(ei).faceLandmarks[0];
+  if(!fo || !fe) return { ok:false, reason:"noface", url:editSrc };
+  const W=ei.naturalWidth, H=ei.naturalHeight, w0=oi.naturalWidth, h0=oi.naturalHeight;
+  const P=fo.slice(0,468).map(p=>[p.x*w0,p.y*h0]), Q=fe.slice(0,468).map(p=>[p.x*W,p.y*H]);
+
+  // Best fit of original face onto AI face: size, turn and shift
+  let mpx=0,mpy=0,mqx=0,mqy=0; const n=P.length;
+  for(let i=0;i<n;i++){ mpx+=P[i][0]; mpy+=P[i][1]; mqx+=Q[i][0]; mqy+=Q[i][1]; }
+  mpx/=n; mpy/=n; mqx/=n; mqy/=n;
+  let S=0,A=0,B=0;
+  for(let i=0;i<n;i++){ const x=P[i][0]-mpx,y=P[i][1]-mpy,u=Q[i][0]-mqx,v=Q[i][1]-mqy; S+=x*x+y*y; A+=x*u+y*v; B+=x*v-y*u; }
+  const a=A/S, b=B/S, tx=mqx-(a*mpx-b*mpy), ty=mqy-(b*mpx+a*mpy);
+  const T=P.map(([x,y])=>[a*x-b*y+tx, b*x+a*y+ty]);
+
+  const d=(i,j)=>Math.hypot(T[i][0]-T[j][0],T[i][1]-T[j][1]);
+  const faceW=d(234,454), faceH=d(10,152);
+  let err=0; for(let i=0;i<n;i++) err+=Math.hypot(T[i][0]-Q[i][0],T[i][1]-Q[i][1]); err/=n;
+  if(err > faceW*0.08) return { ok:false, reason:"moved", url:editSrc };
+
+  // Area to restore: jaw line up to just above the brows (or the eyes, if bangs)
+  const ux=(T[10][0]-T[152][0])/faceH, uy=(T[10][1]-T[152][1])/faceH;
+  const top = opts.bangs ? LIDS.map(i=>[T[i][0]+ux*faceH*0.03, T[i][1]+uy*faceH*0.03])
+                         : BROWS.map(i=>[T[i][0]+ux*faceH*0.05, T[i][1]+uy*faceH*0.05]);
+  let poly=hull(JAW.map(i=>T[i]).concat(top));
+  const cx=poly.reduce((s,p)=>s+p[0],0)/poly.length, cy=poly.reduce((s,p)=>s+p[1],0)/poly.length;
+  poly=poly.map(([x,y])=>[cx+(x-cx)*0.93, cy+(y-cy)*0.93]);
+
+  const feather=faceW*0.03, detailR=faceW*0.025, pad=Math.ceil(feather*3+detailR*3+4);
+  const xs=poly.map(p=>p[0]), ys=poly.map(p=>p[1]);
+  const x0=Math.max(0,Math.floor(Math.min(...xs))-pad), y0=Math.max(0,Math.floor(Math.min(...ys))-pad);
+  const x1=Math.min(W,Math.ceil(Math.max(...xs))+pad), y1=Math.min(H,Math.ceil(Math.max(...ys))+pad);
+  const cw=x1-x0, ch=y1-y0;
+  if(cw<8||ch<8) return { ok:false, reason:"noface", url:editSrc };
+
+  const mk=()=>{ const c=document.createElement("canvas"); c.width=cw; c.height=ch; return c; };
+  const co=mk(), cxo=co.getContext("2d",{willReadFrequently:true});
+  cxo.setTransform(a,b,-b,a,tx-x0,ty-y0); cxo.drawImage(oi,0,0);
+  const ce=mk(), cxe=ce.getContext("2d",{willReadFrequently:true}); cxe.drawImage(ei,-x0,-y0);
+  const cm=mk(), cxm=cm.getContext("2d",{willReadFrequently:true});
+  cxm.fillStyle="#fff"; cxm.beginPath(); poly.forEach(([x,y],i)=>i?cxm.lineTo(x-x0,y-y0):cxm.moveTo(x-x0,y-y0)); cxm.closePath(); cxm.fill();
+
+  const O=cxo.getImageData(0,0,cw,ch).data, Ed=cxe.getImageData(0,0,cw,ch), E=Ed.data, Md=cxm.getImageData(0,0,cw,ch).data;
+  const N=cw*ch, m0=new Float32Array(N); for(let i=0;i<N;i++) m0[i]=Md[i*4+3]/255;
+  const M=blur(m0,cw,ch,feather);
+  for(let c=0;c<3;c++){
+    const o=new Float32Array(N), e=new Float32Array(N);
+    for(let i=0;i<N;i++){ o[i]=O[i*4+c]; e[i]=E[i*4+c]; }
+    if(mode==="exact"){
+      for(let i=0;i<N;i++) E[i*4+c]=e[i]+M[i]*(o[i]-e[i]);
+    } else {
+      // Natural: fine detail (shapes) from the original, colour and light from the AI photo
+      const ob=blur(o,cw,ch,detailR), eb=blur(e,cw,ch,detailR);
+      for(let i=0;i<N;i++) E[i*4+c]=e[i]+M[i]*((o[i]-ob[i])-(e[i]-eb[i]));
+    }
+  }
+  const out=document.createElement("canvas"); out.width=W; out.height=H;
+  const ox=out.getContext("2d"); ox.drawImage(ei,0,0);
+  cxe.putImageData(Ed,0,0); ox.drawImage(ce,x0,y0);
+  return { ok:true, url:out.toDataURL("image/jpeg",0.92) };
+}
+window.PGFace = { lock, warm(){ getLandmarker().catch(()=>{}); } };
+</script>
+
 <script>
 (function(){
   var $=function(i){return document.getElementById(i)};
   var KEY_NAME="photoGlowKey", MODELS=["gemini-3.1-flash-image","gemini-2.5-flash-image"];
-  var picked={style:null,color:null,makeup:null}, photo=null, edited=null, showingOrig=false;
+  var picked={style:null,color:null,makeup:null}, photo=null, rawEdit=null, finalImg=null, showingOrig=false;
+  var lockMode="natural", lockRun=0;
 
   function getKey(){try{return localStorage.getItem(KEY_NAME)||""}catch(e){return ""}}
   function setKey(v){try{v?localStorage.setItem(KEY_NAME,v):localStorage.removeItem(KEY_NAME)}catch(e){}}
@@ -150,7 +280,7 @@ a.btn{display:block;text-align:center;text-decoration:none}
   $("saveKey").onclick=function(){var v=$("key").value.trim();if(!v){showErr("Paste your key first.");return}memKey=v;setKey(v);$("key").value="";showErr("");refresh()};
   $("clearKey").onclick=function(){memKey="";setKey("");refresh()};
 
-  document.querySelectorAll(".chips").forEach(function(g){
+  document.querySelectorAll(".chips[data-group]").forEach(function(g){
     g.addEventListener("click",function(ev){
       var b=ev.target.closest(".chip");if(!b)return;
       var grp=g.dataset.group, on=b.getAttribute("aria-pressed")==="true";
@@ -173,6 +303,7 @@ a.btn{display:block;text-align:center;text-decoration:none}
       photo={data:data.split(",")[1],url:data};
       $("srcImg").src=data;$("srcStage").hidden=false;
       URL.revokeObjectURL(url);showErr("");refresh();
+      if(window.PGFace)window.PGFace.warm();
     };
     img.onerror=function(){showErr("That file could not be read as a photo. Try a JPG or PNG.")};
     img.src=url;
@@ -216,10 +347,44 @@ a.btn{display:block;text-align:center;text-decoration:none}
     return "Google returned an error ("+res.status+"). "+m;
   }
 
+  var HELP={
+    natural:"Your real face shape is kept, with the new colours and make-up from the edit.",
+    exact:"Your original face is put back exactly. This also removes make-up on the face.",
+    off:"Showing the edit as the AI made it. The face may differ slightly."
+  };
+  function show(url){
+    finalImg=url;showingOrig=false;
+    $("resImg").src=url;$("resImg").hidden=false;$("save").href=url;$("resBtns").hidden=false;
+    $("compare").textContent="Show original";
+  }
+  function applyLock(){
+    if(!rawEdit)return;
+    var run=++lockRun;
+    $("lockHelp").textContent=HELP[lockMode];
+    if(lockMode==="off"||!window.PGFace){$("spin").hidden=true;show(rawEdit);$("resNote").textContent=window.PGFace?"":"Face restore is not available right now.";return}
+    $("spin").hidden=false;$("resImg").hidden=true;$("resNote").textContent="Restoring your face…";
+    window.PGFace.lock(photo.url,rawEdit,lockMode,{bangs:picked.style==="Bangs"}).then(function(r){
+      if(run!==lockRun)return;
+      show(r.url);
+      $("resNote").textContent=r.ok?"":
+        (r.reason==="moved"?"The AI moved the face too much to restore it, so this is the edit as made.":
+         "No face was found, so this is the edit as made.");
+    }).catch(function(){
+      if(run!==lockRun)return;
+      show(rawEdit);$("resNote").textContent="Face restore could not load. Check your connection. This is the edit as made.";
+    }).then(function(){if(run===lockRun)$("spin").hidden=true});
+  }
+  $("lockChips").addEventListener("click",function(ev){
+    var b=ev.target.closest(".chip");if(!b||!rawEdit)return;
+    lockMode=b.dataset.mode;
+    this.querySelectorAll(".chip").forEach(function(c){c.setAttribute("aria-pressed",c===b?"true":"false")});
+    applyLock();
+  });
+
   $("go").onclick=function(){
-    showErr("");$("out").hidden=false;$("resImg").hidden=true;$("resBtns").hidden=true;$("spin").hidden=false;
+    showErr("");$("out").hidden=false;$("resImg").hidden=true;$("resBtns").hidden=true;$("lockBox").hidden=true;$("spin").hidden=false;
     $("resNote").textContent="Working on it. This usually takes 10 to 30 seconds.";
-    $("go").disabled=true;
+    $("go").disabled=true;rawEdit=null;
     var prompt=buildPrompt(), mi=0;
     function attempt(){
       return callModel(MODELS[mi],prompt).then(function(res){
@@ -234,19 +399,16 @@ a.btn{display:block;text-align:center;text-decoration:none}
       });
     }
     attempt().then(function(img){
-      edited=img;showingOrig=false;
-      $("resImg").src=img;$("resImg").hidden=false;$("save").href=img;$("resBtns").hidden=false;
-      $("compare").textContent="Show original";
-      $("resNote").textContent="Photos are marked by Google as AI-edited in hidden data.";
+      rawEdit=img;$("lockBox").hidden=false;applyLock();
     }).catch(function(e){
-      $("out").hidden=true;
+      $("out").hidden=true;$("spin").hidden=true;
       showErr(e&&e.message&&e.message!=="Failed to fetch"?e.message:"Could not reach Google. Check your internet connection and try again.");
-    }).then(function(){$("spin").hidden=true;refresh()});
+    }).then(function(){refresh()});
   };
 
   $("compare").onclick=function(){
     showingOrig=!showingOrig;
-    $("resImg").src=showingOrig?photo.url:edited;
+    $("resImg").src=showingOrig?photo.url:finalImg;
     this.textContent=showingOrig?"Show edited":"Show original";
   };
 
